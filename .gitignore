@@ -19,3 +19,4 @@ testscript.py
 batch_*
 auth.key
 .claude
+.pi/

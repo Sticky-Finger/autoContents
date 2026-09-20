@@ -58,6 +58,45 @@ Step 6. pdf_generator           → 用 pikepdf 把目录项作为书签（Outli
                                   → 输出 output_pdf/<书名>_with_toc.pdf
 ```
 
+#### 3.1.1 业务流程图（Mermaid）
+
+```mermaid
+flowchart TD
+    PDF([扫描版 PDF 文件]) --> Entry{入口选择}
+
+    Entry -->|Web 浏览器| WebUI["app.py<br/>Flask"]
+    Entry -->|AI Agent 调用| MCP["mcp_server.py<br/>FastMCP"]
+    Entry -->|脚本批量处理| Batch["pipeline.process_pdfs"]
+
+    WebUI --> Session
+    MCP --> Session
+    Batch --> Session
+
+    Session["data/session_id/<br/>会话目录"] --> S1
+
+    S1["<b>★ Step 1</b><br/>pdf_metadata_extractor<br/>调 LLM 5~50 次<br/>输出 book_name / toc_start..end / content_start"]:::llm
+    S2["<b>Step 2</b><br/>pdf_to_image<br/>不调 LLM<br/>目录页 → JPG 1500px"]:::nolm
+    S3["<b>★ Step 3</b><br/>qwen_vl_extract<br/>调 LLM 每页 1~3 次<br/>JPG → CSV title,page_number"]:::llm
+    S4["<b>★ Step 4</b><br/>determine_toc_levels<br/>调 LLM 每页 1~5 次<br/>首图 Few-shot → JSON + level"]:::llm
+    S5["<b>Step 5</b><br/>content_postprocessor<br/>不调 LLM<br/>合并 + 归一化 level"]:::nolm
+    S6["<b>Step 6</b><br/>pdf_generator<br/>不调 LLM<br/>pikepdf 写书签到 PDF"]:::nolm
+
+    S1 -->|JSON 元数据| S2
+    S2 -->|JPG 目录页| S3
+    S3 -->|CSV title,page| S4
+    S4 -->|带 level JSON| S5
+    S5 -->|final JSON| S6
+    S6 --> Done(["带书签 PDF<br/>浏览器下载 / MCP 返回路径"])
+
+    classDef llm fill:#ffcccc,stroke:#cc0000,stroke-width:2px,color:#000
+    classDef nolm fill:#cce5cc,stroke:#006600,stroke-width:1px,color:#000
+```
+
+**图例**：
+- 🔴 红色框 = 调用 LLM 的步骤（共 3 个：Step 1 / 3 / 4）
+- 🟢 绿色框 = 纯本地处理的步骤（共 3 个：Step 2 / 5 / 6）
+- 实线箭头 = 数据/文件流转方向
+
 **会话目录结构**（在 `data/<session_id>/` 下）：
 ```
 input_pdf/         上传的 PDF + 初始 metadata JSON

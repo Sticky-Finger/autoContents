@@ -31,6 +31,7 @@ STEP_SEQUENCE = [
     ("qwen_vl_extract", "目录数据提取"),
     ("determine_toc_levels", "目录层级确定"),
     ("content_postprocessor", "目录后处理"),
+    ("anchor_calibrator", "锚点校验"),
     ("pdf_generator", "生成 PDF"),
 ]
 
@@ -148,6 +149,9 @@ def build_step_env(base_dir: str | Path) -> dict:
         "PYTHONUTF8": "1",
         "PDF_METADATA_EXTRACTOR_INPUT": f"{base_dir}/input_pdf",
         "PDF_METADATA_EXTRACTOR_OUTPUT": f"{base_dir}/input_pdf",
+        # anchor_calibrator 需要原始 PDF 路径和 content_start 当 offset_hint。
+        # 兼容旧变量名，anchor_calibrator 会同时认 ANCHOR_PDF_PATH / ANCHOR_OFFSET_HINT。
+        "ANCHOR_PDF_PATH": f"{base_dir}/input_pdf",
         "PDF2JPG_INPUT": f"{base_dir}/input_pdf",
         "PDF2JPG_OUTPUT": f"{base_dir}/mark/input_image",
         "QWEN_VL_EXTRACT_INPUT": f"{base_dir}/mark/input_image",

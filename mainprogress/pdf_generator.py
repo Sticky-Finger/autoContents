@@ -73,27 +73,34 @@ def process_pdf_with_bookmarks():
             info_data = json.load(f)
         content_start = info_data.get('content_start', 1)
         toc_start = info_data.get('toc_start', 1)
-        
+
         # 读取目录数据
         with open(content_json_path, 'r', encoding='utf-8') as f:
             toc_data = json.load(f)
-            
+
+        # 读 anchor_report.json（如果存在，且 applied=true，跳过 +content_start 偏移）
+        # 因为锚点校验已经把 number 直接转成了"物理页"
+        anchor_report_path = os.path.join(input_dir_1, 'anchor_report.json')
+        anchor_applied = False
+        if os.path.exists(anchor_report_path):
+            try:
+                with open(anchor_report_path, 'r', encoding='utf-8') as f:
+                    rep = json.load(f)
+                anchor_applied = bool(rep.get('applied'))
+            except Exception:
+                anchor_applied = False
+
         # 移除 JSON 中可能已存在的 "目录" 项，避免重复
         toc_data = [item for item in toc_data if item.get('text') != '目录']
-        
-        # 先将所有页码 +1
-        for item in toc_data:
-            if 'number' in item and isinstance(item['number'], (int, float)):
-                item['number'] = item['number'] + 1
-        
-        # 添加硬编码的"目录"条目，作为第一个 L1 标题
+
+        # 添加硬编码的"目录"条目，作为第一个 L1 标题（不参与 +content_start 偏移）
         toc_entry = {
             'text': '目录',
             'number': toc_start,
             'level': 1
         }
         toc_data.insert(0, toc_entry)
-        
+
         # 验证并调整页码，收集有效条目（保留所有有效项，不再删除孤立标题）
         valid_items = []
         for item in toc_data:
@@ -102,9 +109,10 @@ def process_pdf_with_bookmarks():
                     if not isinstance(item['number'], (int, float)):
                         print(f"警告：跳过无效页码的条目 '{item['text']}'")
                         continue
-                    # 应用内容起始页偏移
-                    item['number'] = item['number'] + content_start - 1
-                
+                    # 仅当锚点校验未应用时才回退到 +content_start - 1（旧逻辑等价于 +content_start）
+                    if not anchor_applied:
+                        item['number'] = item['number'] + content_start - 1
+
                 valid_items.append(item)
             except (KeyError, TypeError) as e:
                 print(f"警告：跳过格式错误的条目：{str(e)}")

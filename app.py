@@ -16,6 +16,7 @@ from mainprogress.pipeline import (
 from mainprogress.llm_config import (
     load_llm_config, resolve_value, DEFAULT_BASE_URL, DEFAULT_MODEL,
 )
+from mainprogress.markdown_toc import parse_markdown_outline, render_markdown_outline
 
 logger = logging.getLogger('gunicorn.error')
 
@@ -181,6 +182,204 @@ def run_script(session_id, script_index, retry_count):
         'retryCount': retry_count,
         'scriptIndex': script_index,
         'session_id': session_id
+    })
+
+
+# ===== 分两步执行：跑 Step1~Step5.5，然后回传 markdown 供编辑 =====
+@app.route('/run_to_edit/<session_id>/<int:upto_step>/<int:retry_count>')
+def run_to_edit(session_id, upto_step, retry_count):
+    """串行跑 Step1..upto_step（默认 5，对应 anchor_calibrator 之前一步）。
+
+    返回最后一步的成功/失败信息。成功时前端再调 /toc_markdown 拿编辑器初值。
+    """
+    upto_step = max(0, min(upto_step, len(STEP_SEQUENCE) - 1))
+    base_dir = os.path.abspath(os.path.join('data', session_id))
+    # 整体在一个 try 里包，单步异常不重试——前端有按钮可重跑单步
+    for idx in range(upto_step + 1):
+        step = run_step(idx, base_dir, timeout=SCRIPT_TIMEOUT)
+        if not step.ok:
+            return jsonify({
+                'status': 'error',
+                'failed_at': step.desc,
+                'message': step.error or f'{step.desc}执行失败',
+                'stdout': step.stdout,
+                'stderr': step.stderr,
+                'scriptIndex': idx,
+                'retryCount': retry_count,
+                'session_id': session_id,
+            })
+    return jsonify({
+        'status': 'success',
+        'message': f'Step 0..{upto_step} 完成，可进入编辑',
+        'session_id': session_id,
+        'totalScripts': len(STEP_SEQUENCE),
+    })
+
+
+@app.route('/toc_markdown/<session_id>')
+def toc_markdown(session_id):
+    """读 final.json（含锚点校正后结果）→ 渲染成 markdown 文本。"""
+    base_dir = os.path.abspath(os.path.join('data', session_id))
+    la_dir = os.path.join(base_dir, 'level_adjusted_content')
+    try:
+        files = [f for f in os.listdir(la_dir) if f.endswith('_final.json')]
+    except FileNotFoundError:
+        return jsonify({'status': 'error', 'message': f'找不到目录 {la_dir}'}), 404
+    if len(files) != 1:
+        return jsonify({
+            'status': 'error',
+            'message': f'期望 1 个 _final.json，找到 {len(files)} 个',
+        }), 400
+    with open(os.path.join(la_dir, files[0]), 'r', encoding='utf-8') as f:
+        items = json.load(f)
+    md = render_markdown_outline(items if isinstance(items, list) else [])
+
+    # 同时读 anchor_report 报告，给前端展示给用户看
+    anchor_report_path = os.path.join(la_dir, 'anchor_report.json')
+    anchor_report = None
+    if os.path.exists(anchor_report_path):
+        try:
+            with open(anchor_report_path, 'r', encoding='utf-8') as f:
+                anchor_report = json.load(f)
+        except Exception:
+            anchor_report = None
+
+    return jsonify({
+        'status': 'success',
+        'markdown': md,
+        'anchor_report': anchor_report,
+        'item_count': len(items) if isinstance(items, list) else 0,
+    })
+
+
+@app.route('/generate_pdf_md/<session_id>', methods=['POST'])
+def generate_pdf_md(session_id):
+    """接收 markdown 文本 → 解析为 items → 覆盖 final.json → 跑 pdf_generator。"""
+    base_dir = os.path.abspath(os.path.join('data', session_id))
+    la_dir = os.path.join(base_dir, 'level_adjusted_content')
+    input_pdf_dir = os.path.join(base_dir, 'input_pdf')
+
+    payload = request.get_json(silent=True) or {}
+    md_text = payload.get('markdown', '')
+    if not md_text.strip():
+        return jsonify({'status': 'error', 'message': 'markdown 文本为空'}), 400
+
+    items = parse_markdown_outline(md_text)
+    if not items:
+        return jsonify({'status': 'error', 'message': '解析后没有有效条目'}), 400
+
+    try:
+        files = [f for f in os.listdir(la_dir) if f.endswith('_final.json')]
+        if len(files) != 1:
+            return jsonify({
+                'status': 'error',
+                'message': f'期望 1 个 _final.json，找到 {len(files)} 个',
+            }), 400
+        target_json = os.path.join(la_dir, files[0])
+    except FileNotFoundError:
+        return jsonify({'status': 'error', 'message': f'找不到目录 {la_dir}'}), 404
+
+    # 备份 + 写
+    backup_path = target_json + '.before_md'
+    try:
+        with open(target_json, 'r', encoding='utf-8') as f:
+            old = f.read()
+        with open(backup_path, 'w', encoding='utf-8') as f:
+            f.write(old)
+    except Exception:
+        pass
+
+    with open(target_json, 'w', encoding='utf-8') as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+
+    # 跑 pdf_generator。index = pdf_generator 在 STEP_SEQUENCE 里的下标 = 6（5.5 之后）。
+    pdf_gen_index = None
+    for i, (name, _) in enumerate(STEP_SEQUENCE):
+        if name == 'pdf_generator':
+            pdf_gen_index = i
+            break
+    if pdf_gen_index is None:
+        return jsonify({'status': 'error', 'message': '流水线未配置 pdf_generator'}), 500
+
+    step = run_step(pdf_gen_index, base_dir, timeout=SCRIPT_TIMEOUT)
+    if not step.ok:
+        # 失败恢复原 json
+        try:
+            with open(backup_path, 'r', encoding='utf-8') as f:
+                old_text = f.read()
+            with open(target_json, 'w', encoding='utf-8') as f:
+                f.write(old_text)
+        except Exception:
+            pass
+        return jsonify({
+            'status': 'error',
+            'message': step.error or 'pdf_generator 执行失败；已回滚最终 JSON',
+            'stderr': step.stderr,
+        }), 500
+
+    return jsonify({
+        'status': 'success',
+        'message': 'PDF 已生成，可下载',
+        'session_id': session_id,
+        'download_url': f'/download_result/{session_id}',
+        'item_count_written': len(items),
+    })
+
+
+@app.route('/inspect_anchor/<session_id>', methods=['POST'])
+def inspect_anchor(session_id):
+    """让程序读一次 VL，给出"建议 delta"。**不会改写文件**。
+
+    请求体: {"items": [{text, number, level}, ...]}
+    响应:   {"status": "success", "suggestion": AnchorSuggest.to_dict()}
+    """
+    base_dir = os.path.abspath(os.path.join('data', session_id))
+    payload = request.get_json(silent=True) or {}
+    items = payload.get('items', [])
+    if not isinstance(items, list) or not items:
+        return jsonify({'status': 'error', 'message': 'items 为空或非数组'}), 400
+
+    # 延迟 import 避免循环
+    from mainprogress.anchor_calibrator import suggest_anchor_delta, SAFE_DELTA
+
+    pdf_path = os.path.join(base_dir, 'input_pdf')
+    pdfs = sorted(p for p in Path(pdf_path).glob('*.pdf'))
+    if not pdfs:
+        return jsonify({'status': 'error', 'message': f'{pdf_path} 找不到 PDF'}), 404
+    pdf_path = str(pdfs[0])
+
+    info_json_path = None
+    for f in Path(base_dir, 'input_pdf').glob('*.json'):
+        if not f.name.endswith('_final.json'):
+            info_json_path = f
+            break
+    meta = {}
+    if info_json_path and info_json_path.exists():
+        try:
+            with open(info_json_path, 'r', encoding='utf-8') as f:
+                meta = json.load(f)
+        except Exception:
+            meta = {}
+
+    offset_hint = meta.get('content_start') if isinstance(meta.get('content_start'), int) else 0
+    toc_start = meta.get('toc_start')
+    toc_end = meta.get('toc_end')
+
+    # 注意：anchor_calibrator 内部会修改 items.number（就地），所以先深拷贝
+    import copy
+    items_copy = copy.deepcopy(items)
+
+    sug = suggest_anchor_delta(
+        items_copy, pdf_path,
+        offset_hint=int(offset_hint),
+        toc_start=int(toc_start) if isinstance(toc_start, int) else None,
+        toc_end=int(toc_end) if isinstance(toc_end, int) else None,
+        save_dir=os.path.join(base_dir, 'level_adjusted_content', 'anchor_checks'),
+    )
+    return jsonify({
+        'status': 'success',
+        'suggestion': sug.to_dict(),
+        'safe_delta': SAFE_DELTA,
     })
 
 @app.route('/stream_log')

@@ -543,10 +543,81 @@
         </div>
 
         <button id="startButton" onclick="startProcess()" disabled>开始执行</button>
+        <button id="splitStartButton" onclick="startSplitProcess()" disabled
+                style="background-color:#3498db;margin-left:8px;">分步执行（编辑大纲）</button>
 
         <div id="tasksContainer" style="margin-top: 20px; display: flex; flex-direction: column; gap: 20px;"></div>
 
         <div id="log" class="log" style="margin-top: 20px;"></div>
+
+        <!-- 分步执行：编辑大纲 UI -->
+        <div id="mdEditor" hidden
+             style="margin-top:20px; padding:15px; border:1px solid #444; border-radius:6px; background:rgba(0,0,0,0.2);">
+            <h3 style="margin-top:0;">大纲编辑器</h3>
+            <div id="mdEditorStatus" style="margin-bottom:10px; color:#aaa; font-size:14px;"></div>
+
+            <div id="anchorReportBox" hidden
+                 style="margin-bottom:10px; padding:10px; border-radius:4px; background:rgba(255,200,0,0.1); border:1px solid #e0a020; font-size:13px;">
+                <strong>锚点校验报告：</strong>
+                <span id="anchorReportText"></span>
+            </div>
+
+            <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
+                <span style="color:#888; font-size:13px; margin-right:4px; align-self:center;">批量偏移:</span>
+                <button class="btn-icon" onclick="applyMdTool(-10)">-10</button>
+                <button class="btn-icon" onclick="applyMdTool(-5)">-5</button>
+                <button class="btn-icon" onclick="applyMdTool(-1)">-1</button>
+                <button class="btn-icon" onclick="applyMdTool(+1)">+1</button>
+                <button class="btn-icon" onclick="applyMdTool(+5)">+5</button>
+                <button class="btn-icon" onclick="applyMdTool(+10)">+10</button>
+                <span style="border-left:1px solid #555; margin:0 6px;"></span>
+                <button class="btn-icon" onclick="showAnchorRealign()">🔧 锚点重对齐</button>
+                <button class="btn-icon" onclick="callBackendAnchorInspect()">🔍 程序校准建议</button>
+            </div>
+
+            <div style="display:flex; gap:10px;">
+                <textarea id="mdInput"
+                          style="flex:1; min-height:420px; font-family:Consolas,Menlo,monospace; font-size:13px;
+                                 background:rgba(0,0,0,0.4); color:#e0e0e0; border:1px solid #444;
+                                 border-radius:4px; padding:10px; resize:vertical;"></textarea>
+                <pre id="mdPreview"
+                     style="flex:1; min-height:420px; margin:0; padding:10px; overflow:auto;
+                            background:rgba(0,0,0,0.4); color:#bbb; border:1px solid #444;
+                            border-radius:4px; font-family:Consolas,Menlo,monospace; font-size:13px;
+                            white-space:pre-wrap;"></pre>
+            </div>
+
+            <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
+                <button onclick="generatePdfFromMarkdown()"
+                        style="padding:10px 20px; background-color:#27ae60; color:white; border:none; border-radius:4px; cursor:pointer;">
+                    生成 PDF（写入大纲）
+                </button>
+                <button onclick="loadMarkdownForEdit(true)"
+                        style="padding:10px 20px; background-color:#555; color:white; border:none; border-radius:4px; cursor:pointer;">
+                    重新加载（放弃编辑）
+                </button>
+            </div>
+        </div>
+
+        <!-- 锚点重对齐小弹窗 -->
+        <div id="anchorRealignModal" class="modal" hidden>
+            <div class="modal-content" style="max-width:420px;">
+                <span class="close" onclick="closeAnchorRealign()">&times;</span>
+                <h3 style="margin-top:0;">锚点重对齐</h3>
+                <p style="font-size:13px; color:#aaa;">
+                    填入首节点的"真实印页页码"（你在 PDF 上看到的那个数字）。所有节点的页码都会加上这个差值。
+                </p>
+                <label>真实印页：<input type="number" id="anchorNewPrinted"
+                                          style="width:80px; padding:4px; margin-left:6px;"></label>
+                <div style="margin-top:14px; display:flex; gap:8px;">
+                    <button onclick="applyAnchorRealign()"
+                            style="padding:6px 14px; background:#27ae60; color:#fff; border:none; border-radius:4px;">应用 delta</button>
+                    <button onclick="closeAnchorRealign()"
+                            style="padding:6px 14px; background:#777; color:#fff; border:none; border-radius:4px;">取消</button>
+                </div>
+                <div id="anchorRealignPreview" style="margin-top:10px; font-size:12px; color:#aaa;"></div>
+            </div>
+        </div>
         
         <div class="collapsible-wrapper">
             <div class="collapsible-header" onclick="toggleCollapsible('llmContent', 'llmChevron')">
@@ -699,11 +770,14 @@
 
         function updateStartButton() {
             const startButton = document.getElementById('startButton');
+            const splitButton = document.getElementById('splitStartButton');
             const hasFiles = selectedFiles.length > 0;
             const isRunning = Array.from(tasks.values()).some(t => t.isProcessing);
             startButton.disabled = !hasFiles || isRunning;
             startButton.textContent = isRunning ? '处理中...' : '开始执行';
             startButton.title = '';
+            splitButton.disabled = !hasFiles || isRunning;
+            splitButton.textContent = isRunning ? '分步执行中...' : '分步执行（编辑大纲）';
         }
 
         ['configName', 'apiKey', 'baseUrl', 'model'].forEach(id => {
@@ -1164,6 +1238,267 @@
                 addLog('保存 LLM 配置失败：' + error.message, 'error');
             }
         }
+
+        // ===== 分步执行：让用户先编辑大纲，再点"生成 PDF" =====
+        function getNextSessionId() {
+            const els = document.querySelectorAll('.task-card');
+            for (const el of els) {
+                if (el.dataset && el.dataset.sessionId) return el.dataset.sessionId;
+            }
+            return null;
+        }
+
+        async function startSplitProcess() {
+            if (selectedFiles.length === 0) {
+                alert('请先选择 PDF 文件');
+                return;
+            }
+            const btn = document.getElementById('splitStartButton');
+            btn.disabled = true;
+            btn.textContent = '分步执行中...';
+
+            const logEl = document.getElementById('mdEditorStatus');
+            logEl.textContent = '正在上传并初始化...';
+
+            try {
+                // 1) 上传（沿用旧的上传流）
+                const sessionId = await uploadOneForSplit(selectedFiles[0]);
+                if (!sessionId) {
+                    logEl.textContent = '上传失败';
+                    btn.disabled = false;
+                    btn.textContent = '分步执行（编辑大纲）';
+                    return;
+                }
+
+                logEl.textContent = `session=${sessionId}; 串行跑 Step1~5...`;
+
+                // 2) 调 /run_to_edit 把 idx=5（content_postprocessor）跑完，最后一并停下不进 pdf_generator
+                //    在 STEP_SEQUENCE 里 anchor_calibrator 的下标是 5，pdf_generator 是 6。
+                //    所以 upto_step = 5 即停。
+                const uptoStep = 5;
+                const resp = await fetch(`/run_to_edit/${sessionId}/${uptoStep}/0`, {
+                    method: 'GET',
+                });
+                const data = await resp.json();
+                if (data.status !== 'success') {
+                    logEl.textContent = `失败 @ ${data.failed_at || 'unknown'}: ${data.message}`;
+                    btn.disabled = false;
+                    btn.textContent = '分步执行（编辑大纲）';
+                    return;
+                }
+                logEl.textContent = `Step 1~${uptoStep} 完成，进入编辑模式（session=${sessionId}）`;
+
+                // 3) 拉 markdown 让用户编辑
+                await loadMarkdownForEdit(false);
+
+                document.getElementById('mdEditor').hidden = false;
+                window.scrollTo({top: document.getElementById('mdEditor').offsetTop, behavior: 'smooth'});
+            } catch (e) {
+                logEl.textContent = `异常：${e.message}`;
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '分步执行（编辑大纲）';
+            }
+        }
+
+        async function uploadOneForSplit(file) {
+            const fd = new FormData();
+            fd.append('pdf', file, file.name);
+            const resp = await fetch('/upload', {method: 'POST', body: fd});
+            const data = await resp.json();
+            if (data.status !== 'success') {
+                alert('上传失败：' + (data.message || '未知错误'));
+                return null;
+            }
+            return data.session_id;
+        }
+
+        let currentEditSessionId = null;
+
+        async function loadMarkdownForEdit(forceReload) {
+            // 从已运行的 session 中最近一个拿
+            const tasks = document.querySelectorAll('.task-card');
+            let sid = null;
+            for (const el of tasks) {
+                if (el.dataset && el.dataset.sessionId) { sid = el.dataset.sessionId; break; }
+            }
+            if (!sid) {
+                // 没有 task card；从最近一次 /upload 的 lastSessionId 兜底
+                if (window.lastUploadSessionId) sid = window.lastUploadSessionId;
+            }
+            if (!sid) {
+                alert('找不到可编辑的 session，请先上传 PDF');
+                return;
+            }
+            currentEditSessionId = sid;
+            const r = await fetch(`/toc_markdown/${sid}`);
+            const data = await r.json();
+            if (data.status !== 'success') {
+                alert('加载失败：' + (data.message || ''));
+                return;
+            }
+            const ta = document.getElementById('mdInput');
+            if (forceReload || !ta.value.trim()) {
+                ta.value = data.markdown;
+            }
+            updateMdPreview();
+            const ar = data.anchor_report;
+            const box = document.getElementById('anchorReportBox');
+            const txt = document.getElementById('anchorReportText');
+            if (ar) {
+                const o = [
+                    `期望 = ${ar.first_printed}`,
+                    `实际读到 = ${ar.actual_printed ?? '?'}`,
+                    `delta = ${ar.delta ?? '?'}`,
+                    `applied = ${ar.applied ?? '?'}`,
+                    `note = ${ar.note || ''}`,
+                ].join('；');
+                txt.textContent = o;
+                box.hidden = false;
+            } else {
+                box.hidden = true;
+            }
+        }
+
+        function updateMdPreview() {
+            const ta = document.getElementById('mdInput');
+            const pre = document.getElementById('mdPreview');
+            // 给 textarea 里的 [N] 高亮显示（用回车替换）
+            const lines = ta.value.split('\n').map(l => l || ' ');
+            pre.textContent = lines.join('\n');
+        }
+
+        async function applyMdTool(delta) {
+            const ta = document.getElementById('mdInput');
+            ta.value = shiftPagesInMarkdown(ta.value, delta);
+            updateMdPreview();
+        }
+
+        function shiftPagesInMarkdown(md, delta) {
+            if (!delta) return md;
+            return md.replace(/\[(\d+)\](?!\d)/g, (m, p) => {
+                const n = parseInt(p, 10) + delta;
+                return n > 0 ? `[${n}]` : `[?]`;
+            });
+        }
+
+        async function callBackendAnchorInspect() {
+            if (!currentEditSessionId) {
+                alert('还没有可用的 session');
+                return;
+            }
+            // 让用户先保存一下 final.json（不必写到 tmp）然后跑建议
+            // 这一步只是查看，不会改写文件
+            const ta = document.getElementById('mdInput');
+            const items = parseMdSimple(ta.value);
+            const body = JSON.stringify({items});
+            try {
+                const r = await fetch(`/inspect_anchor/${currentEditSessionId}`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body,
+                });
+                const data = await r.json();
+                if (data.status !== 'success') {
+                    alert('失败：' + (data.message || ''));
+                    return;
+                }
+                const sug = data.suggestion || {};
+                const txt = [
+                    `VL 读到印页: ${sug.actual_printed ?? '?'}`,
+                    `期望印页: ${sug.first_printed ?? '?'}`,
+                    `建议 delta = ${sug.delta ?? '?'}`,
+                    `note: ${sug.note || ''}`,
+                ].join('\n');
+                const apply = !isNaN(parseInt(sug.delta, 10))
+                              && Math.abs(sug.delta) <= 10;
+                if (apply && confirm('应用此 delta 到大纲?\n\n' + txt)) {
+                    ta.value = shiftPagesInMarkdown(ta.value, parseInt(sug.delta, 10));
+                    updateMdPreview();
+                } else {
+                    alert('建议：\n' + txt + '\n（未自动应用，请人工确认后用工具栏按钮）');
+                }
+            } catch (e) {
+                alert('请求失败：' + e.message);
+            }
+        }
+
+        function parseMdSimple(md) {
+            // 极简：仅给后端 inspect_anchor 用，与 markdown_toc.py 行为对齐
+            const items = [];
+            const stack = [];
+            const lines = md.split('\n');
+            for (const raw of lines) {
+                const line = raw.replace(/\s*#.*$/, '').trimEnd();
+                if (!line) continue;
+                const m = /^(\s*)-\s+(.+?)$/.exec(line);
+                if (!m) continue;
+                const indentWidth = (m[1].replace(/\t/g, '    ')).length;
+                const rest = m[2].trim();
+                const pm = /\s*\[(\d+)\]\s*$/.exec(rest);
+                const number = pm ? parseInt(pm[1], 10) : null;
+                const text = pm ? rest.slice(0, pm.index).trim() : rest;
+                while (stack.length && stack[stack.length - 1].w >= indentWidth) stack.pop();
+                const level = (stack.length ? stack[stack.length - 1].lv : 0) + 1;
+                items.push({text, number, level});
+                stack.push({w: indentWidth, lv: level});
+            }
+            return items;
+        }
+
+        function showAnchorRealign() {
+            document.getElementById('anchorNewPrinted').value = '';
+            document.getElementById('anchorRealignPreview').textContent = '';
+            document.getElementById('anchorRealignModal').hidden = false;
+        }
+        function closeAnchorRealign() {
+            document.getElementById('anchorRealignModal').hidden = true;
+        }
+        function applyAnchorRealign() {
+            const newVal = parseInt(document.getElementById('anchorNewPrinted').value, 10);
+            if (isNaN(newVal) || newVal <= 0) { alert('请填入有效正整数'); return; }
+            const ta = document.getElementById('mdInput');
+            // 找第一行带 [N] 的印页
+            const m = /\[(\d+)\]/.exec(ta.value);
+            if (!m) { alert('找不到首个页码条目'); return; }
+            const oldVal = parseInt(m[1], 10);
+            const delta = newVal - oldVal;
+            if (delta === 0) { closeAnchorRealign(); return; }
+            ta.value = shiftPagesInMarkdown(ta.value, delta);
+            updateMdPreview();
+            closeAnchorRealign();
+        }
+
+        async function generatePdfFromMarkdown() {
+            if (!currentEditSessionId) { alert('请先分步执行'); return; }
+            const ta = document.getElementById('mdInput');
+            const md = ta.value;
+            if (!md.trim()) { alert('大纲为空'); return; }
+            const logEl = document.getElementById('mdEditorStatus');
+            logEl.textContent = '正在写入大纲并生成 PDF...';
+            try {
+                const r = await fetch(`/generate_pdf_md/${currentEditSessionId}`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({markdown: md}),
+                });
+                const data = await r.json();
+                if (data.status !== 'success') {
+                    logEl.textContent = '失败：' + (data.message || '');
+                    return;
+                }
+                logEl.textContent = `写入完成，共 ${data.item_count_written} 条；开始下载...`;
+                // 复用现有下载流
+                downloadResult(currentEditSessionId);
+            } catch (e) {
+                logEl.textContent = '异常：' + e.message;
+            }
+        }
+
+        // 监听 textarea 输入实时刷新预览
+        document.addEventListener('input', (e) => {
+            if (e.target && e.target.id === 'mdInput') updateMdPreview();
+        });
     </script>
 </body>
 </html>

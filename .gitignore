@@ -20,3 +20,7 @@ batch_*
 auth.key
 .claude
 .pi/
+
+# 个人/敏感配置（不要入库）
+.env
+static/llm_config.json

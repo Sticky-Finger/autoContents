@@ -142,6 +142,10 @@ def build_step_env(base_dir: str | Path) -> dict:
         pass  # 加载失败时静默跳过，子进程会自行处理
     env.update({
         "BASE_DIR": base_dir,
+        # Windows Python 默认 stdout 编码是 cp1252，子进程 print 中文时会
+        # UnicodeEncodeError → 抛回主进程当作步骤失败。这里强制子进程走 UTF-8。
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
         "PDF_METADATA_EXTRACTOR_INPUT": f"{base_dir}/input_pdf",
         "PDF_METADATA_EXTRACTOR_OUTPUT": f"{base_dir}/input_pdf",
         "PDF2JPG_INPUT": f"{base_dir}/input_pdf",
@@ -173,6 +177,8 @@ def run_step(index: int, base_dir: str | Path, timeout: int = DEFAULT_STEP_TIMEO
             cwd=str(SCRIPT_DIR),
             capture_output=True,
             text=True,
+            encoding="utf-8",   # 防止子进程输出混杂字符把父进程 cp1252 解码炸掉
+            errors="replace",
             timeout=timeout,
         )
         return StepResult(

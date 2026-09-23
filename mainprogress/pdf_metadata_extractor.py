@@ -165,288 +165,154 @@ async def fetch_toc_from_image(client: AsyncOpenAI, model: str, b64_img: str, st
                 json.dump({"error": str(e), "page_range": f"{start_p}-{end_p}"}, f, ensure_ascii=False, indent=2)
         return ""
 
-def parse_toc_json(text: str) -> tuple:
-    """安全解析 LLM 输出的 JSON，剥离 Markdown 标记"""
+def parse_is_toc_response(text: str):
+    """解析单窗口的"是否包含目录"响应。返回 True/False/None。"""
     if not text:
-        return None, None
+        return None
     try:
         clean_text = re.sub(r'^```(?:json)?\s*', '', text.strip(), flags=re.MULTILINE)
         clean_text = re.sub(r'\s*```$', '', clean_text, flags=re.MULTILINE)
         data = json.loads(clean_text)
-        return data.get("toc_start"), data.get("toc_end")
+        val = data.get("is_toc")
+        if isinstance(val, bool):
+            return val
+        return None
     except Exception as e:
-        error_msg = f"解析目录 JSON 失败：{e}, 原始文本：{text}"
+        error_msg = f"解析 is_toc JSON 失败：{e}, 原始文本：{text}"
         logger.error(error_msg)
         write_log(error_msg)
-        return None, None
-
-def merge_continuous_ranges(page_list: list) -> tuple:
-    """
-    将分散的页码列表合并为最大的连续区间。
-    逻辑：排序后，如果相邻页码差值 <= 1，视为连续。
-    返回最大连续区间的 (start, end)。
-    """
-    if not page_list:
-        return None, None
-    
-    sorted_pages = sorted(list(set(page_list)))
-    if len(sorted_pages) == 1:
-        return sorted_pages[0], sorted_pages[0]
-    
-    best_start = sorted_pages[0]
-    best_end = sorted_pages[0]
-    max_len = 1
-    
-    current_start = sorted_pages[0]
-    current_end = sorted_pages[0]
-    
-    for i in range(1, len(sorted_pages)):
-        prev = sorted_pages[i-1]
-        curr = sorted_pages[i]
-        
-        if curr - prev <= 1:
-            current_end = curr
-        else:
-            current_len = current_end - current_start + 1
-            if current_len > max_len:
-                max_len = current_len
-                best_start = current_start
-                best_end = current_end
-            current_start = curr
-            current_end = curr
-            
-    current_len = current_end - current_start + 1
-    if current_len > max_len:
-        best_start = current_start
-        best_end = current_end
-        
-    return best_start, best_end
+        return None
 
 async def extract_toc_info(pdf_path: str, client: AsyncOpenAI, model: str, initial_data_dir: str) -> tuple:
-    """使用滑动窗口提取目录，并对冲突页进行单页投票"""
+    """顺序扫描 + 早停定位目录范围。
+
+    每次扫描 2 页窗口，问 LLM "是否包含目录"；扫到"前有后无"的转折就停。
+    最多扫 20 页（10 个窗口），LLM 调用 ≤ 10 次。
+    返回 (toc_start, toc_end)，都未识别时返回 (None, None)。
+    """
+    WINDOW = 2
+    SCAN_LIMIT = 20
+
     doc = fitz.open(pdf_path)
     total_pages = len(doc)
-    
-    write_log(f"开始提取目录信息，总页数：{total_pages}")
-    
-    # 控制并发度为 8
+    upper = min(SCAN_LIMIT, total_pages)
+
+    write_log(f"开始提取目录信息，总页数：{total_pages}, 扫描上限 {upper}")
+    info_msg = f"开始顺序扫描前 {upper} 页（{WINDOW}-页窗口）"
+    print(f"[INFO] {info_msg}")
+    write_log(info_msg)
+
     semaphore = asyncio.Semaphore(8)
-    # 记录每一页被判定为目录和非目录的次数
-    page_votes = {i: {"is_toc": 0, "not_toc": 0} for i in range(1, total_pages + 1)}
-    
-    async def process_window(start_p, end_p):
+
+    async def ask_window(start_p, end_p):
+        """向 LLM 询问一个 2-页窗口是否包含目录。"""
         async with semaphore:
             img_filename = f"concat_pages_{start_p}_{end_p}.jpg"
             img_save_path = os.path.join(initial_data_dir, img_filename)
             raw_filename = f"toc_response_{start_p}_{end_p}.json"
             raw_save_path = os.path.join(initial_data_dir, raw_filename)
-            
+
             b64_img = create_concat_image_b64(doc, start_p, end_p, save_path=img_save_path)
             if not b64_img:
-                return start_p, end_p, None, None, None
-                
-            raw_res = await fetch_toc_from_image(client, model, b64_img, start_p, end_p, raw_save_path)
-            toc_start, toc_end = parse_toc_json(raw_res)
-            
-            detail_filename = f"toc_detail_{start_p}_{end_p}.json"
-            detail_save_path = os.path.join(initial_data_dir, detail_filename)
-            detail_data = {
-                "page_range": f"{start_p}-{end_p}",
-                "parsed_result": {"toc_start": toc_start, "toc_end": toc_end},
-                "raw_response": raw_res,
-                "image_saved_as": img_filename
-            }
-            with open(detail_save_path, 'w', encoding='utf-8') as f:
-                json.dump(detail_data, f, ensure_ascii=False, indent=2)
-                
-            return start_p, end_p, toc_start, toc_end, raw_res
+                return start_p, end_p, None
 
-    async def run_batch(start_page, end_page_limit):
-        """执行一个批次的滑动窗口扫描"""
-        windows = []
-        for i in range(start_page, end_page_limit, 2):
-            if i > total_pages:
-                break
-            windows.append((i, min(i + 3, total_pages)))
-            
-        if not windows:
-            return
-            
-        tasks = [process_window(s, e) for s, e in windows]
-        results = await asyncio.gather(*tasks)
-        
-        for s, e, t_start, t_end, _ in results:
-            if t_start is None: continue
-            for p in range(s, e + 1):
-                if t_start <= p <= t_end:
-                    page_votes[p]["is_toc"] += 1
-                else:
-                    page_votes[p]["not_toc"] += 1
+            prompt = f"""这是一张由 PDF 第 {start_p}-{end_p} 页横向拼接而成的图片，每页下方标注了它的物理页码（PDFNumber）。
+请判断这几页里是否包含目录页。
 
-    def has_toc_in_range(votes_dict, start_p, end_p):
-        """检查指定范围内是否有被投票为目录的页"""
-        for p in range(start_p, end_p + 1):
-            if votes_dict.get(p, {}).get("is_toc", 0) > 0:
-                return True
-        return False
+【目录的严格定义】：页内存在多个"标题 - 页码"对（如"第一章 绪论 ... 1"），且通常顶部有"目录"或"Contents"标题。
+如果某一页没有"标题 - 页码"对（例如纯文本正文、封面、版权页、序言、章节首页），则它不是目录。
 
-    # 动态扫描与拓展逻辑
-    current_limit = min(20, total_pages)
-    last_scanned = 0
-    retry_count = 0
-    max_retries = 5
-    toc_found = False
-
-    info_msg = f"正在分析目录范围：第 1 到 {current_limit} 页 (滑动窗口)"
-    print(f"[INFO] {info_msg}")
-    write_log(info_msg)
-
-    while current_limit < 100 and current_limit < total_pages:
-        # 执行当前批次的扫描
-        await run_batch(last_scanned + 1, current_limit + 1)
-        last_scanned = current_limit
-
-        if not toc_found:
-            # 尚未发现目录，检查当前已扫描范围
-            if has_toc_in_range(page_votes, 1, current_limit):
-                toc_found = True
-                info_msg = f"在第 1-{current_limit} 页范围内发现目录，开始边界拓展检测"
-                print(f"[INFO] {info_msg}")
-                write_log(info_msg)
-            else:
-                # 未发现目录，触发向后搜索机制
-                if retry_count < max_retries:
-                    retry_count += 1
-                    next_limit = min(current_limit + 10, 100)
-                    info_msg = f"前 {current_limit} 页未找到目录，尝试向后搜索至第 {next_limit} 页 (尝试 {retry_count}/{max_retries})"
-                    print(f"[INFO] {info_msg}")
-                    write_log(info_msg)
-                    current_limit = next_limit
-                    continue
-                else:
-                    break # 重试耗尽，停止搜索
-
-        # 已发现目录，检查当前边界页是否仍为目录
-        if toc_found:
-            if page_votes.get(current_limit, {}).get("is_toc", 0) > 0:
-                # 边界页是目录，继续向后拓展
-                next_limit = min(current_limit + 10, 100)
-                if next_limit <= current_limit:
-                    break
-                info_msg = f"第 {current_limit} 页确认为目录，拓展扫描范围至第 {next_limit} 页"
-                print(f"[INFO] {info_msg}")
-                write_log(info_msg)
-                current_limit = next_limit
-                continue
-            else:
-                # 边界页不是目录，说明目录已结束
-                break
-
-    # 冲突检测与单页投票
-    conflict_pages = []
-    final_toc_pages = []
-    
-    for p, votes in page_votes.items():
-        if votes["is_toc"] > 0 and votes["not_toc"] > 0:
-            conflict_pages.append(p)
-        elif votes["is_toc"] > 0:
-            final_toc_pages.append(p)
-            
-    if conflict_pages:
-        info_msg = f"发现冲突页，进行单页投票：{conflict_pages}"
-        print(f"[INFO] {info_msg}")
-        write_log(info_msg)
-        
-        async def resolve_conflict(p):
-            async with semaphore:
-                img_filename = f"single_page_{p}.jpg"
-                img_save_path = os.path.join(initial_data_dir, img_filename)
-                raw_filename = f"single_toc_response_{p}.json"
-                raw_save_path = os.path.join(initial_data_dir, raw_filename)
-                
-                b64_img = create_concat_image_b64(doc, p, p, save_path=img_save_path)
-                if not b64_img:
-                    return p, False, None
-                    
-                prompt = f"""这是一张 PDF 页面的图片，物理页码为 {p}。
-请判断这一页是否是目录。目录的严格定义为：这张图中是否能提取出多个标题 - 页码对。
 【输出要求】：
-1. 仅输出 JSON 格式，不要包含任何 markdown 标记。
-2. 如果是目录，输出：{{"is_toc": true}}
-3. 如果不是目录，输出：{{"is_toc": false}}"""
+1. 仅输出 JSON 格式，不要包含任何 markdown 标记（如 ```json ）、解释或额外文本。
+2. 如果包含目录，输出：{{"is_toc": true}}
+3. 如果不含目录，输出：{{"is_toc": false}}"""
 
-                try:
-                    completion = await client.chat.completions.create(
-                        model=model,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": prompt},
-                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                                ]
-                            }
+            try:
+                completion = await client.chat.completions.create(
+                    model=model,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
                         ],
-                        extra_body={"enable_thinking": False},
-                        temperature=0,
-                    )
-                    raw_content = completion.choices[0].message.content.strip()
-                    
-                    with open(raw_save_path, 'w', encoding='utf-8') as f:
-                        json.dump({"page": p, "raw_response": raw_content}, f, ensure_ascii=False, indent=2)
-                        
-                    clean_text = re.sub(r'^```(?:json)?\s*', '', raw_content, flags=re.MULTILINE)
-                    clean_text = re.sub(r'\s*```$', '', clean_text, flags=re.MULTILINE)
-                    data = json.loads(clean_text)
-                    is_toc = data.get("is_toc", False)
-                    
-                    detail_filename = f"single_vote_detail_{p}.json"
-                    detail_save_path = os.path.join(initial_data_dir, detail_filename)
-                    detail_data = {
-                        "page": p,
-                        "parsed_result": {"is_toc": is_toc},
-                        "raw_response": raw_content,
-                        "image_saved_as": img_filename
-                    }
-                    with open(detail_save_path, 'w', encoding='utf-8') as f:
-                        json.dump(detail_data, f, ensure_ascii=False, indent=2)
-                        
-                    return p, is_toc, raw_content
-                except Exception as e:
-                    logger.error(f"单页投票失败 (页码 {p}): {e}")
-                    return p, False, None
+                    }],
+                    extra_body={"enable_thinking": False},
+                    temperature=0,
+                )
+                raw_content = completion.choices[0].message.content.strip()
 
-        conflict_tasks = [resolve_conflict(p) for p in conflict_pages]
-        conflict_results = await asyncio.gather(*conflict_tasks)
-        
-        for p, is_toc, _ in conflict_results:
-            if is_toc:
-                final_toc_pages.append(p)
+                with open(raw_save_path, 'w', encoding='utf-8') as f:
+                    json.dump({
+                        "page_range": f"{start_p}-{end_p}",
+                        "raw_response": raw_content,
+                        "model": model,
+                    }, f, ensure_ascii=False, indent=2)
+                write_log(f"窗口 {start_p}-{end_p} 响应已保存")
+
+                detail_filename = f"toc_detail_{start_p}_{end_p}.json"
+                with open(os.path.join(initial_data_dir, detail_filename), 'w', encoding='utf-8') as f:
+                    is_toc_parsed = parse_is_toc_response(raw_content)
+                    json.dump({
+                        "page_range": f"{start_p}-{end_p}",
+                        "parsed_result": {"is_toc": is_toc_parsed},
+                        "raw_response": raw_content,
+                        "image_saved_as": img_filename,
+                    }, f, ensure_ascii=False, indent=2)
+
+                return start_p, end_p, parse_is_toc_response(raw_content)
+            except Exception as e:
+                error_msg = f"窗口 {start_p}-{end_p} LLM 调用失败：{e}"
+                logger.error(error_msg)
+                write_log(error_msg)
+                if raw_save_path:
+                    with open(raw_save_path, 'w', encoding='utf-8') as f:
+                        json.dump({"error": str(e), "page_range": f"{start_p}-{end_p}"}, f, ensure_ascii=False, indent=2)
+                return start_p, end_p, None
+
+    toc_start = toc_end = None
+    p = 1
+    while p <= upper:
+        win_end = min(p + WINDOW - 1, upper)
+        s, e, is_toc = await ask_window(p, win_end)
+
+        if is_toc is True:
+            if toc_start is None:
+                toc_start = s
+                info_msg = f"首次检测到目录：第 {s}-{e} 页"
+                print(f"[INFO] {info_msg}")
+                write_log(info_msg)
+            toc_end = e
+            p += WINDOW
+        elif is_toc is False:
+            if toc_start is not None:
+                # 前面是 TOC，现在不是 → 目录已结束
+                info_msg = f"目录已结束于第 {toc_end} 页（窗口 {s}-{e} 判定非目录）"
+                print(f"[INFO] {info_msg}")
+                write_log(info_msg)
+                break
+            p += WINDOW
+        else:
+            # is_toc is None：LLM 失败/解析异常。当作非目录保守处理，避免单点失败拖垮整次
+            warn_msg = f"窗口 {s}-{e} 判定结果不确定（LLM 异常），保守视为非目录"
+            logger.warning(warn_msg)
+            write_log(warn_msg)
+            if toc_start is not None:
+                break
+            p += WINDOW
 
     doc.close()
 
-    if not final_toc_pages:
-        warn_msg = "未识别到任何目录页"
+    if toc_start is None:
+        warn_msg = f"前 {upper} 页内未识别到目录页"
         print(f"[WARNING] {warn_msg}")
         write_log(warn_msg)
         return None, None
 
-    global_toc_start, global_toc_end = merge_continuous_ranges(final_toc_pages)
-    
-    if global_toc_start is None:
-        return None, None
-
-    if global_toc_end >= 120:
-        warn_msg = "目录识别达到或超过 120 页上限，触发熔断，强制设置为 1 和 2"
-        print(f"[WARNING] {warn_msg}")
-        write_log(warn_msg)
-        return 1, 2
-
-    info_msg = f"目录页码合并完成：{global_toc_start}-{global_toc_end} (最终识别页码数：{len(final_toc_pages)})"
+    info_msg = f"目录页码确认：{toc_start}-{toc_end}"
     print(f"[INFO] {info_msg}")
     write_log(info_msg)
-
-    return global_toc_start, global_toc_end
+    return toc_start, toc_end
 
 async def extract_book_name(pdf_path: str, original_filename: str, client: AsyncOpenAI, model: str) -> str:
     """提取 PDF 第一页并调用 LLM 识别书名"""
@@ -766,14 +632,16 @@ async def main():
     print(f"[INFO] {info_msg}")
     write_log(info_msg)
     
-    # 传递 initial_data_dir 给 calculate_offset
+    # 并行：书名 + 目录范围。content_start 直接从 toc_end 推（toc_end + 1），
+    # 不再调用 calculate_offset（其 LLM 反推 offset 的实现噪声大、成功率低）。
     book_name_task = extract_book_name(pdf_path, pdf_filename, client, model)
-    offset_task = calculate_offset(pdf_path, client, model, initial_data_dir)
     toc_task = extract_toc_info(pdf_path, client, model, initial_data_dir)
-    
-    book_name, content_start, (toc_start, toc_end) = await asyncio.gather(
-        book_name_task, offset_task, toc_task
+
+    book_name, (toc_start, toc_end) = await asyncio.gather(
+        book_name_task, toc_task
     )
+    # 结构性假设：目录结束后紧接正文第一页 → content_start = toc_end + 1
+    content_start = (toc_end + 1) if (toc_start is not None and toc_end is not None) else None
 
     try:
         with open(json_path, 'r', encoding='utf-8') as f:

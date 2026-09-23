@@ -975,7 +975,11 @@
                     updateTaskProgress(sessionId, data.totalScripts || 6, data.totalScripts || 6);
                     addTaskLog(sessionId, '所有脚本执行完成', 'success');
                     updateStartButton();
-                    downloadResult(sessionId);
+                    if (task.splitMode) {
+                        await enterEditMode(sessionId);
+                    } else {
+                        downloadResult(sessionId);
+                    }
                     return;
                 }
 
@@ -1240,130 +1244,109 @@
         }
 
         // ===== 分步执行：让用户先编辑大纲，再点"生成 PDF" =====
-        function getNextSessionId() {
-            const els = document.querySelectorAll('.task-card');
-            for (const el of els) {
-                if (el.dataset && el.dataset.sessionId) return el.dataset.sessionId;
-            }
-            return null;
-        }
+        let currentEditSessionId = null;
 
         async function startSplitProcess() {
             if (selectedFiles.length === 0) {
                 alert('请先选择 PDF 文件');
                 return;
             }
+            const file = selectedFiles[0];
+            const tempId = 'split_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+
             const btn = document.getElementById('splitStartButton');
             btn.disabled = true;
             btn.textContent = '分步执行中...';
 
-            const logEl = document.getElementById('mdEditorStatus');
-            logEl.textContent = '正在上传并初始化...';
+            // 1) 创 task card（占位）+ 注册到全局 tasks
+            createTaskUI(tempId, file.name + '（分步）');
+            tasks.set(tempId, { isProcessing: true, file, splitMode: true });
+            addTaskLog(tempId, '准备上传 PDF...', 'normal');
 
+            // 2) 上传
+            let realSessionId;
             try {
-                // 1) 上传（沿用旧的上传流）
-                const sessionId = await uploadOneForSplit(selectedFiles[0]);
-                if (!sessionId) {
-                    logEl.textContent = '上传失败';
-                    btn.disabled = false;
-                    btn.textContent = '分步执行（编辑大纲）';
-                    return;
-                }
-
-                logEl.textContent = `session=${sessionId}; 串行跑 Step1~5...`;
-
-                // 2) 调 /run_to_edit 把 idx=5（content_postprocessor）跑完，最后一并停下不进 pdf_generator
-                //    在 STEP_SEQUENCE 里 anchor_calibrator 的下标是 5，pdf_generator 是 6。
-                //    所以 upto_step = 5 即停。
-                const uptoStep = 5;
-                const resp = await fetch(`/run_to_edit/${sessionId}/${uptoStep}/0`, {
-                    method: 'GET',
-                });
+                const fd = new FormData();
+                fd.append('pdf', file, file.name);
+                const resp = await fetch('/upload', { method: 'POST', body: fd });
                 const data = await resp.json();
                 if (data.status !== 'success') {
-                    logEl.textContent = `失败 @ ${data.failed_at || 'unknown'}: ${data.message}`;
+                    addTaskLog(tempId, `上传失败：${data.message || '未知错误'}`, 'error');
+                    tasks.delete(tempId);
                     btn.disabled = false;
                     btn.textContent = '分步执行（编辑大纲）';
                     return;
                 }
-                logEl.textContent = `Step 1~${uptoStep} 完成，进入编辑模式（session=${sessionId}）`;
-
-                // 3) 拉 markdown 让用户编辑
-                await loadMarkdownForEdit(false);
-
-                document.getElementById('mdEditor').hidden = false;
-                window.scrollTo({top: document.getElementById('mdEditor').offsetTop, behavior: 'smooth'});
+                realSessionId = data.session_id;
+                addTaskLog(tempId, `上传成功，session=${realSessionId}`, 'success');
             } catch (e) {
-                logEl.textContent = `异常：${e.message}`;
-            } finally {
+                addTaskLog(tempId, `上传异常：${e.message}`, 'error');
+                tasks.delete(tempId);
                 btn.disabled = false;
                 btn.textContent = '分步执行（编辑大纲）';
-            }
-        }
-
-        async function uploadOneForSplit(file) {
-            const fd = new FormData();
-            fd.append('pdf', file, file.name);
-            const resp = await fetch('/upload', {method: 'POST', body: fd});
-            const data = await resp.json();
-            if (data.status !== 'success') {
-                alert('上传失败：' + (data.message || '未知错误'));
-                return null;
-            }
-            return data.session_id;
-        }
-
-        let currentEditSessionId = null;
-
-        async function loadMarkdownForEdit(forceReload) {
-            // 从已运行的 session 中最近一个拿
-            const tasks = document.querySelectorAll('.task-card');
-            let sid = null;
-            for (const el of tasks) {
-                if (el.dataset && el.dataset.sessionId) { sid = el.dataset.sessionId; break; }
-            }
-            if (!sid) {
-                // 没有 task card；从最近一次 /upload 的 lastSessionId 兜底
-                if (window.lastUploadSessionId) sid = window.lastUploadSessionId;
-            }
-            if (!sid) {
-                alert('找不到可编辑的 session，请先上传 PDF');
                 return;
             }
-            currentEditSessionId = sid;
-            const r = await fetch(`/toc_markdown/${sid}`);
-            const data = await r.json();
-            if (data.status !== 'success') {
-                alert('加载失败：' + (data.message || ''));
-                return;
-            }
-            const ta = document.getElementById('mdInput');
-            if (forceReload || !ta.value.trim()) {
-                ta.value = data.markdown;
-            }
-            updateMdPreview();
-            const ar = data.anchor_report;
-            const box = document.getElementById('anchorReportBox');
-            const txt = document.getElementById('anchorReportText');
-            if (ar) {
-                const o = [
-                    `期望 = ${ar.first_printed}`,
-                    `实际读到 = ${ar.actual_printed ?? '?'}`,
-                    `delta = ${ar.delta ?? '?'}`,
-                    `applied = ${ar.applied ?? '?'}`,
-                    `note = ${ar.note || ''}`,
-                ].join('；');
-                txt.textContent = o;
-                box.hidden = false;
-            } else {
-                box.hidden = true;
+
+            // 3) 把 task card 的 id 改成真实 sessionId，并把 splitMode 字段带到新 key
+            updateTaskSessionId(tempId, realSessionId);
+            tasks.set(realSessionId, { isProcessing: true, file, splitMode: true });
+            tasks.delete(tempId);
+
+            // 4) 启动主循环（沿用"开始执行"那套，含 task card + 进度 + 日志）
+            updateTaskStatus(realSessionId, '分步执行：开始 Step 1~5...');
+            addTaskLog(realSessionId, '分步执行模式（不会自动写入 PDF；跑完进入大纲编辑器）', 'normal');
+            runScriptForTask(realSessionId, 0, 0);
+
+            btn.disabled = false;
+            btn.textContent = '分步执行（编辑大纲）';
+        }
+
+        // runScriptForTask 在 completed 时根据 task.splitMode 决定走 downloadResult 还是 enterEditMode
+        async function enterEditMode(sessionId) {
+            currentEditSessionId = sessionId;
+            addTaskLog(sessionId, '进入大纲编辑模式', 'success');
+            try {
+                const r = await fetch(`/toc_markdown/${sessionId}`);
+                const data = await r.json();
+                if (data.status !== 'success') {
+                    addTaskLog(sessionId, `加载大纲失败：${data.message || ''}`, 'error');
+                    alert('加载大纲失败：' + (data.message || ''));
+                    return;
+                }
+                const ta = document.getElementById('mdInput');
+                if (!ta.value.trim()) ta.value = data.markdown;
+                updateMdPreview();
+
+                const ar = data.anchor_report;
+                const box = document.getElementById('anchorReportBox');
+                const txt = document.getElementById('anchorReportText');
+                if (ar) {
+                    const o = [
+                        `期望印页: ${ar.first_printed}`,
+                        `实际读到: ${ar.actual_printed ?? '?'}`,
+                        `delta: ${ar.delta ?? '?'}`,
+                        `applied: ${ar.applied ?? '?'}`,
+                        `safe_delta: ${ar.safe_delta ?? '?'}`,
+                        `note: ${ar.note || ''}`,
+                    ].join('；');
+                    txt.textContent = o;
+                    box.hidden = false;
+                } else {
+                    box.hidden = true;
+                }
+
+                document.getElementById('mdEditor').hidden = false;
+                document.getElementById('mdEditorStatus').textContent =
+                    `session=${sessionId}; 共 ${data.item_count || 0} 条目录项；编辑后点"生成 PDF"`;
+                window.scrollTo({top: document.getElementById('mdEditor').offsetTop, behavior: 'smooth'});
+            } catch (e) {
+                addTaskLog(sessionId, `进入编辑异常：${e.message}`, 'error');
             }
         }
 
         function updateMdPreview() {
             const ta = document.getElementById('mdInput');
             const pre = document.getElementById('mdPreview');
-            // 给 textarea 里的 [N] 高亮显示（用回车替换）
             const lines = ta.value.split('\n').map(l => l || ' ');
             pre.textContent = lines.join('\n');
         }
@@ -1387,16 +1370,13 @@
                 alert('还没有可用的 session');
                 return;
             }
-            // 让用户先保存一下 final.json（不必写到 tmp）然后跑建议
-            // 这一步只是查看，不会改写文件
             const ta = document.getElementById('mdInput');
             const items = parseMdSimple(ta.value);
-            const body = JSON.stringify({items});
             try {
                 const r = await fetch(`/inspect_anchor/${currentEditSessionId}`, {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body,
+                    body: JSON.stringify({items}),
                 });
                 const data = await r.json();
                 if (data.status !== 'success') {
@@ -1410,11 +1390,12 @@
                     `建议 delta = ${sug.delta ?? '?'}`,
                     `note: ${sug.note || ''}`,
                 ].join('\n');
-                const apply = !isNaN(parseInt(sug.delta, 10))
-                              && Math.abs(sug.delta) <= 10;
-                if (apply && confirm('应用此 delta 到大纲?\n\n' + txt)) {
-                    ta.value = shiftPagesInMarkdown(ta.value, parseInt(sug.delta, 10));
-                    updateMdPreview();
+                const dInt = parseInt(sug.delta, 10);
+                if (!isNaN(dInt) && Math.abs(dInt) <= 10) {
+                    if (confirm('应用此 delta 到大纲?\n\n' + txt)) {
+                        ta.value = shiftPagesInMarkdown(ta.value, dInt);
+                        updateMdPreview();
+                    }
                 } else {
                     alert('建议：\n' + txt + '\n（未自动应用，请人工确认后用工具栏按钮）');
                 }
@@ -1424,7 +1405,6 @@
         }
 
         function parseMdSimple(md) {
-            // 极简：仅给后端 inspect_anchor 用，与 markdown_toc.py 行为对齐
             const items = [];
             const stack = [];
             const lines = md.split('\n');
@@ -1458,7 +1438,6 @@
             const newVal = parseInt(document.getElementById('anchorNewPrinted').value, 10);
             if (isNaN(newVal) || newVal <= 0) { alert('请填入有效正整数'); return; }
             const ta = document.getElementById('mdInput');
-            // 找第一行带 [N] 的印页
             const m = /\[(\d+)\]/.exec(ta.value);
             if (!m) { alert('找不到首个页码条目'); return; }
             const oldVal = parseInt(m[1], 10);
@@ -1476,6 +1455,7 @@
             if (!md.trim()) { alert('大纲为空'); return; }
             const logEl = document.getElementById('mdEditorStatus');
             logEl.textContent = '正在写入大纲并生成 PDF...';
+            addTaskLog(currentEditSessionId, '生成 PDF：写入大纲...', 'normal');
             try {
                 const r = await fetch(`/generate_pdf_md/${currentEditSessionId}`, {
                     method: 'POST',
@@ -1485,13 +1465,15 @@
                 const data = await r.json();
                 if (data.status !== 'success') {
                     logEl.textContent = '失败：' + (data.message || '');
+                    addTaskLog(currentEditSessionId, `生成失败：${data.message || ''}`, 'error');
                     return;
                 }
                 logEl.textContent = `写入完成，共 ${data.item_count_written} 条；开始下载...`;
-                // 复用现有下载流
+                addTaskLog(currentEditSessionId, `写入完成，共 ${data.item_count_written} 条`, 'success');
                 downloadResult(currentEditSessionId);
             } catch (e) {
                 logEl.textContent = '异常：' + e.message;
+                addTaskLog(currentEditSessionId, `生成异常：${e.message}`, 'error');
             }
         }
 

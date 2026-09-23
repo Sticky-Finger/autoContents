@@ -3,7 +3,15 @@ __pycache__/
 data/
 .DS_Store
 logs/
-todo.md
+# Lowercase root-level notes file (legacy, do not commit)
+# Note: `/todo.md` is restricted to root only; on case-insensitive
+# filesystems it would otherwise swallow `docs/TODO.md`.
+/todo.md
+
+# Explicit allow-list for project docs (overrides the rule above)
+!/docs/TODO.md
+!/docs/plan/
+!/docs/analysis/
 tools/*.json
 tools/*.txt
 错误收集/

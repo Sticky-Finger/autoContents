@@ -4,12 +4,10 @@ import io
 import json
 import base64
 import re
-import random
 import asyncio
 import logging
 import threading
 import traceback
-from collections import Counter
 from pathlib import Path
 import fitz  # PyMuPDF
 from PIL import Image, ImageDraw, ImageFont
@@ -364,210 +362,6 @@ async def extract_book_name(pdf_path: str, original_filename: str, client: Async
         write_log(error_msg)
         return ""
 
-async def fetch_single_offset(client: AsyncOpenAI, model: str, page_num: int, b64_img: str) -> str:
-    """调用 LLM 识别单页的页码偏移量"""
-    prompt = f"""你是一个专业的文档页码识别专家。你的任务是识别图片中页面底部或顶部标注的实际印刷页码，并计算正文偏移量。
-计算公式：正文偏移量 = PDF 物理页码 - 印刷页码。
-
-当前图片的 PDF 物理页码是：{page_num}
-
-【示例 1】
-物理页码：25
-图片中底部写着："10"
-计算：25 - 10 = 15
-输出：15
-
-【示例 2】
-物理页码：12
-图片中顶部写着："- 2 -"
-计算：12 - 2 = 10
-输出：10
-
-【示例 3】
-物理页码：100
-图片中没有明确的阿拉伯数字页码
-输出：Error
-
-【错误示例】
-物理页码：25
-图片中顶部写着："20"
-计算：25 - 20 = -5
-输出：-5
-
-请仔细观察图片，找到印刷页码，并严格按照上述格式，仅输出计算后的正文偏移量数字。不要输出任何解释。"""
-    try:
-        completion = await client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                    ]
-                }
-            ],
-            extra_body={"enable_thinking": False},
-            temperature=0,
-        )
-        return completion.choices[0].message.content.strip()
-    except Exception as e:
-        error_msg = f"获取第 {page_num} 页偏移量失败：{e}"
-        logger.error(error_msg)
-        write_log(error_msg)
-        return "Error"
-
-async def calculate_offset(pdf_path: str, client: AsyncOpenAI, model: str, initial_data_dir: str) -> int:
-    """
-    自动计算正文偏移量。
-    逻辑优化：
-    1. 先随机取 5 页。
-    2. 统计众数，若众数数量 < 4，则再随机取 5 页（不重复），共 10 页一起统计。
-    3. 将所有过程的图片、原始响应、解析结果保存到 initial_data/offset_log.json。
-    """
-    log_entries = []
-    try:
-        doc = fitz.open(pdf_path)
-        total_pages = len(doc)
-        start_idx = int(total_pages * 0.2)
-        end_idx = int(total_pages * 0.8)
-        if end_idx <= start_idx:
-            end_idx = total_pages - 1
-            start_idx = 0
-
-        pool = list(range(start_idx, end_idx + 1))
-        if len(pool) < 5:
-            doc.close()
-            return None
-
-        # 第一轮：取 5 页
-        selected_pages_1 = random.sample(pool, 5)
-        remaining_pool = [p for p in pool if p not in selected_pages_1]
-        
-        all_selected_indices = selected_pages_1[:]
-        
-        # 如果需要第二轮
-        need_second_round = False
-        
-        # 临时存储第一轮结果用于判断
-        first_round_results = []
-        
-        # 定义目标长边像素
-        TARGET_LONG_EDGE = 1500
-
-        for p in selected_pages_1:
-            page = doc[p]
-            rect = page.rect
-            max_dim = max(rect.width, rect.height)
-            
-            # 修正逻辑：始终计算缩放比例
-            if max_dim == 0:
-                continue
-            zoom = TARGET_LONG_EDGE / max_dim
-            
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat)
-            img_data = pix.tobytes("jpeg")
-            base64_image = base64.b64encode(img_data).decode('utf-8')
-            
-            raw_res = await fetch_single_offset(client, model, p + 1, base64_image)
-            
-            # 记录日志数据
-            entry = {
-                "physical_page": p + 1,
-                "raw_response": raw_res,
-                "parsed_offset": None,
-                "image_base64_preview": base64_image[:100] + "..." # 仅存预览，避免 JSON 过大，实际图片可单独存如需
-            }
-            
-            if raw_res.isdigit() or (raw_res.startswith('-') and raw_res[1:].isdigit()):
-                val = int(raw_res)
-                entry["parsed_offset"] = val
-                first_round_results.append(val)
-            else:
-                entry["parsed_offset"] = "Error"
-            
-            log_entries.append(entry)
-
-        # 检查众数逻辑
-        if first_round_results:
-            counter = Counter(first_round_results)
-            most_common_val, count = counter.most_common(1)[0]
-            if count < 4 and len(remaining_pool) >= 5:
-                need_second_round = True
-                write_log(f"第一轮众数数量为 {count} (<4)，启动第二轮采样。")
-        
-        if need_second_round:
-            selected_pages_2 = random.sample(remaining_pool, 5)
-            all_selected_indices.extend(selected_pages_2)
-            
-            for p in selected_pages_2:
-                page = doc[p]
-                rect = page.rect
-                max_dim = max(rect.width, rect.height)
-                
-                # 修正逻辑：始终计算缩放比例
-                if max_dim == 0:
-                    continue
-                zoom = TARGET_LONG_EDGE / max_dim
-                
-                mat = fitz.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat)
-                img_data = pix.tobytes("jpeg")
-                base64_image = base64.b64encode(img_data).decode('utf-8')
-                
-                raw_res = await fetch_single_offset(client, model, p + 1, base64_image)
-                
-                entry = {
-                    "physical_page": p + 1,
-                    "raw_response": raw_res,
-                    "parsed_offset": None,
-                    "round": 2
-                }
-                
-                if raw_res.isdigit() or (raw_res.startswith('-') and raw_res[1:].isdigit()):
-                    val = int(raw_res)
-                    entry["parsed_offset"] = val
-                    # 加入总结果列表用于最终计算（这里不需要显式列表，直接用 log_entries 过滤即可）
-                else:
-                    entry["parsed_offset"] = "Error"
-                
-                log_entries.append(entry)
-
-        doc.close()
-
-        # 收集所有有效偏移量
-        all_offsets = [entry["parsed_offset"] for entry in log_entries if isinstance(entry["parsed_offset"], int)]
-        
-        # 保存详细日志到 initial_data
-        offset_log_path = os.path.join(initial_data_dir, "offset_calculation_log.json")
-        summary = {
-            "total_samples": len(log_entries),
-            "valid_samples": len(all_offsets),
-            "details": log_entries
-        }
-        with open(offset_log_path, 'w', encoding='utf-8') as f:
-            json.dump(summary, f, ensure_ascii=False, indent=2)
-        write_log(f"偏移量计算详细日志已保存至：{offset_log_path}")
-
-        if all_offsets:
-            most_common_offset = Counter(all_offsets).most_common(1)[0][0]
-            info_msg = f"自动计算偏移量成功：{most_common_offset} (基于 {len(all_offsets)} 个有效样本)"
-            print(f"[INFO] {info_msg}")
-            write_log(info_msg)
-            return most_common_offset
-        else:
-            warn_msg = "未能自动计算出有效的偏移量"
-            print(f"[WARNING] {warn_msg}")
-            write_log(warn_msg)
-            return None
-            
-    except Exception as e:
-        error_msg = f"自动计算偏移量过程发生异常：{str(e)}"
-        logger.error(error_msg)
-        write_log(error_msg)
-        return None
-
 async def main():
     write_log("=== pdf_metadata_extractor.py 开始执行 ===")
     
@@ -632,8 +426,7 @@ async def main():
     print(f"[INFO] {info_msg}")
     write_log(info_msg)
     
-    # 并行：书名 + 目录范围。content_start 直接从 toc_end 推（toc_end + 1），
-    # 不再调用 calculate_offset（其 LLM 反推 offset 的实现噪声大、成功率低）。
+    # 并行：书名 + 目录范围。content_start 从 toc_end 直接推（toc_end + 1）。
     book_name_task = extract_book_name(pdf_path, pdf_filename, client, model)
     toc_task = extract_toc_info(pdf_path, client, model, initial_data_dir)
 

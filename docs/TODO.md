@@ -4,7 +4,4 @@
   - 已实现并提交（commit `874081c`）
   - 同步把 `content_start` 改为 `toc_end + 1`（去除有噪声的 LLM-based `calculate_offset`）
   - 在 `应用随机过程.pdf` 上验证：`toc_start=7, toc_end=8, content_start=9`，5 次 LLM 调用
-
-可选跟进：
-
-- [ ] 删除已不再调用的 `calculate_offset` 函数（`pdf_metadata_extractor.py:420-?`）
+  - 死代码 `calculate_offset` + `fetch_single_offset` 已删除（commit `?`）
